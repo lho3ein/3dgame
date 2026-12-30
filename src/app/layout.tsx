@@ -13,6 +13,11 @@ export const metadata: Metadata = {
   description:
     "کنسول بازی سه‌بعدی تحت وب: بدون نصب برنامه، QR را با موبایل اسکن کن و تا ۱۰ نفر همزمان بازی‌های سه‌بعدی WebGL اجرا کن.",
   metadataBase: new URL("https://3dgame.lho3ein.ir"),
+  icons: {
+    icon: "/icon.svg",
+    shortcut: "/icon.svg",
+    apple: "/icon.svg",
+  },
   openGraph: {
     title: "3DGame — گوشیتو دسته کن، سه‌بعدی بازی کن!",
     description:
