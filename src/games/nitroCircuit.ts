@@ -36,11 +36,11 @@ const STRAIGHT_HALF = 11;
 const TRACK_RADIUS = 10.5;
 const TRACK_WIDTH = 6.4;
 
-// 4 checkpoints around the counter-clockwise circuit
+// 4 checkpoints around the counter-clockwise circuit (Gate 0 strictly past x=0 finish line)
 const GATES: Array<{ x: number; z: number }> = [
-  { x: 4, z: TRACK_RADIUS }, // bottom straight (start/finish is x=0, z=+10.5 heading +X)
+  { x: 7.5, z: TRACK_RADIUS }, // bottom straight past start/finish
   { x: STRAIGHT_HALF + TRACK_RADIUS, z: 0 }, // right curve apex
-  { x: -4, z: -TRACK_RADIUS }, // top straight
+  { x: -7.5, z: -TRACK_RADIUS }, // top straight
   { x: -(STRAIGHT_HALF + TRACK_RADIUS), z: 0 }, // left curve apex
 ];
 
@@ -323,11 +323,11 @@ export class NitroCircuitGame implements Game3DInstance {
       }
 
       const mag = Math.hypot(ix, iy);
-      const usingNitro = boostPressed && r.nitroFuel > 4 && mag > 0.1;
+      const usingNitro = boostPressed && r.nitroFuel > 4 && (mag > 0.08 || !r.isBot);
       if (usingNitro) {
-        r.nitroFuel = Math.max(0, r.nitroFuel - dt * 42);
+        r.nitroFuel = Math.max(0, r.nitroFuel - dt * 40);
       } else {
-        r.nitroFuel = Math.min(100, r.nitroFuel + dt * 18);
+        r.nitroFuel = Math.min(100, r.nitroFuel + dt * 20);
       }
       r.flame.visible = usingNitro;
 
@@ -337,6 +337,10 @@ export class NitroCircuitGame implements Game3DInstance {
         const nz = iy / Math.max(1, mag);
         r.vx += nx * accel * dt;
         r.vz += nz * accel * dt;
+      } else if (boostPressed) {
+        // Holding A without stick drives straight ahead in current heading!
+        r.vx += Math.sin(r.heading) * accel * dt;
+        r.vz += Math.cos(r.heading) * accel * dt;
       }
 
       // Boost pad hit
@@ -398,14 +402,8 @@ export class NitroCircuitGame implements Game3DInstance {
 
       // Checkpoint & Lap progression
       const gate = GATES[r.nextGate];
-      if (Math.hypot(r.x - gate.x, r.z - gate.z) < 7.8) {
+      if (Math.hypot(r.x - gate.x, r.z - gate.z) < 6.2) {
         r.nextGate = (r.nextGate + 1) % GATES.length;
-        if (r.nextGate === 1 && r.laps >= 0) {
-          // Passed gate 0; if completed full cycle (0 -> 1 -> 2 -> 3 -> 0)
-        }
-        if (r.nextGate === 0) {
-          // All 4 checkpoints visited, ready to cross finish line at x >= 0, z > 3
-        }
       }
 
       // Finish line crossing check after visiting all gates (nextGate wrapped to 0 and progress > 0)

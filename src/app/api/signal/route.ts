@@ -8,8 +8,8 @@ import {
   OFFER_SLOTS,
   type OfferRecord,
   RELAY_SLOTS,
-  type RelayHostPacket,
-  type RelayPadPacket,
+  type RelayHostMailbox,
+  type RelayPadMailbox,
   type RoomRecord,
 } from "@/lib/server/signalStore";
 
@@ -38,14 +38,14 @@ export async function POST(request: Request) {
     actionTag = action || "empty";
     const now = Date.now();
 
-    // 1) Host heartbeat + fetch pending WebRTC SDP offers + fetch Relay packets
+    // 1) Host heartbeat + fetch pending WebRTC SDP offers + sync Relay mailboxes
     if (action === "host") {
       let code = String(body.code || "").replace(/\D/g, "");
       let key = String(body.key || "");
 
-      let room = code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
+      const room =
+        code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
       if (!room || (room.key !== key && now - room.hostSeen < 25_000)) {
-        // Allocate a fresh 6-digit room code
         for (let attempt = 0; attempt < 6; attempt++) {
           const candidate =
             attempt === 0 && code.length === 6 && !room ? code : randomDigits(6);
@@ -60,26 +60,32 @@ export async function POST(request: Request) {
         key = room.key;
       }
 
-      const updatedRoom: RoomRecord = { code, key, hostSeen: now };
-      await kvSet(`room:${code}`, updatedRoom, 90);
+      await kvSet<RoomRecord>(`room:${code}`, { code, key, hostSeen: now }, 90);
 
-      // Push outbound relay messages from host to relay pads if provided
-      const hostOut = Array.isArray(body.relayOut)
-        ? (body.relayOut as Array<{ cid: string; seq: number; events: unknown[] }>)
+      // Write outbound host state snapshots for each relay pad
+      const relayOut = Array.isArray(body.relayOut)
+        ? (body.relayOut as Array<{
+            cid: string;
+            mailbox: Omit<RelayHostMailbox, "ts">;
+          }>)
         : [];
-      if (hostOut.length > 0) {
+      if (relayOut.length > 0) {
         await Promise.all(
-          hostOut.slice(0, 10).map((pkt) =>
-            kvSet<RelayHostPacket>(
-              `rh:${code}:${String(pkt.cid).slice(0, 24)}`,
-              { seq: Number(pkt.seq) || 0, ts: now, events: pkt.events.slice(0, 24) },
+          relayOut.slice(0, 10).map((item) =>
+            kvSet<RelayHostMailbox>(
+              `rh:${code}:${String(item.cid).slice(0, 24)}`,
+              {
+                ts: now,
+                welcome: item.mailbox.welcome,
+                mode: item.mailbox.mode,
+                vibs: (item.mailbox.vibs || []).slice(-6),
+              },
               45
             )
           )
         );
       }
 
-      // Read all offer slots & relay pad slots in parallel (atomic per-slot keys)
       const [offerResults, relayResults] = await Promise.all([
         Promise.all(
           Array.from({ length: OFFER_SLOTS }, (_, s) =>
@@ -88,7 +94,7 @@ export async function POST(request: Request) {
         ),
         Promise.all(
           Array.from({ length: RELAY_SLOTS }, (_, s) =>
-            kvGet<RelayPadPacket>(`rp:${code}:${s}`)
+            kvGet<RelayPadMailbox>(`rp:${code}:${s}`)
           )
         ),
       ]);
@@ -103,10 +109,10 @@ export async function POST(request: Request) {
         }
       }
 
-      const relayIn: RelayPadPacket[] = [];
+      const relayIn: RelayPadMailbox[] = [];
       for (let s = 0; s < RELAY_SLOTS; s++) {
         const rp = relayResults[s];
-        if (rp && now - rp.ts < 12_000) {
+        if (rp && now - rp.ts < 10_000) {
           relayIn.push(rp);
         }
       }
@@ -122,14 +128,15 @@ export async function POST(request: Request) {
       );
     }
 
-    // 2) Host posts WebRTC SDP Answer for a specific phone offer pid
+    // 2) Host posts WebRTC SDP Answer
     if (action === "answer") {
       const code = String(body.code || "").replace(/\D/g, "");
       const key = String(body.key || "");
       const pid = String(body.pid || "").slice(0, 32);
       const sdp = String(body.sdp || "");
 
-      const room = code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
+      const room =
+        code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
       if (!room || room.key !== key || !pid || !sdp) {
         metric("signal.requests", 1, { action: "answer", outcome: "denied" });
         return Response.json({ ok: false }, { status: 403 });
@@ -137,7 +144,10 @@ export async function POST(request: Request) {
 
       await kvSet<AnswerRecord>(`ans:${code}:${pid}`, { sdp, ts: now }, 45);
       metric("signal.requests", 1, { action: "answer", outcome: "ok" });
-      return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+      return Response.json(
+        { ok: true },
+        { headers: { "Cache-Control": "no-store" } }
+      );
     }
 
     // 3) Phone posts WebRTC SDP Offer
@@ -146,7 +156,8 @@ export async function POST(request: Request) {
       const sdp = String(body.sdp || "");
       const cid = String(body.cid || randomToken()).slice(0, 24);
 
-      const room = code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
+      const room =
+        code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
       if (!room || now - room.hostSeen > 30_000) {
         metric("signal.requests", 1, { action: "offer", outcome: "noroom" });
         return Response.json(
@@ -202,14 +213,13 @@ export async function POST(request: Request) {
       return Response.json({}, { headers: { "Cache-Control": "no-store" } });
     }
 
-    // 5) Symmetric-NAT Cloud Relay Fallback (4G/5G phone <-> Home Wi-Fi PC)
+    // 5) Lossless Symmetric-NAT Cloud Relay Fallback (4G/5G phone <-> Home Wi-Fi PC)
     if (action === "relay") {
       const code = String(body.code || "").replace(/\D/g, "");
       const cid = String(body.cid || "").slice(0, 24);
-      const seq = Number(body.seq) || 0;
-      const events = Array.isArray(body.events) ? body.events.slice(0, 24) : [];
 
-      const room = code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
+      const room =
+        code.length === 6 ? await kvGet<RoomRecord>(`room:${code}`) : null;
       if (!room || now - room.hostSeen > 30_000 || !cid) {
         metric("signal.requests", 1, { action: "relay", outcome: "noroom" });
         return Response.json(
@@ -220,24 +230,74 @@ export async function POST(request: Request) {
 
       const baseSlot = hashSlot(cid, RELAY_SLOTS);
       let slot = baseSlot;
+      let existingMine: RelayPadMailbox | null = null;
+
       for (let probe = 0; probe < RELAY_SLOTS; probe++) {
         const candidate = (baseSlot + probe) % RELAY_SLOTS;
-        const cur = await kvGet<RelayPadPacket>(`rp:${code}:${candidate}`);
-        if (!cur || cur.cid === cid || now - cur.ts > 12_000) {
+        const cur = await kvGet<RelayPadMailbox>(`rp:${code}:${candidate}`);
+        if (!cur || now - cur.ts > 10_000) {
           slot = candidate;
+          break;
+        }
+        if (cur.cid === cid) {
+          slot = candidate;
+          existingMine = cur;
           break;
         }
       }
 
-      await kvSet<RelayPadPacket>(
+      const joinIn =
+        body.join && typeof body.join === "object"
+          ? {
+              name: String(
+                (body.join as Record<string, unknown>).name || "بازیکن"
+              ).slice(0, 14),
+            }
+          : existingMine?.join ?? null;
+
+      const inputIn =
+        body.latestInput && typeof body.latestInput === "object"
+          ? {
+              x: Number((body.latestInput as Record<string, unknown>).x) || 0,
+              y: Number((body.latestInput as Record<string, unknown>).y) || 0,
+              a: (body.latestInput as Record<string, unknown>).a ? 1 : 0,
+              b: (body.latestInput as Record<string, unknown>).b ? 1 : 0,
+              na: Number((body.latestInput as Record<string, unknown>).na) || 0,
+              nb: Number((body.latestInput as Record<string, unknown>).nb) || 0,
+            }
+          : existingMine?.latestInput ?? null;
+
+      const incomingCmds = Array.isArray(body.commands)
+        ? (body.commands as Array<{ seq: number; ev: Record<string, unknown> }>)
+        : [];
+      const mergedMap = new Map<
+        number,
+        { seq: number; ev: Record<string, unknown> }
+      >();
+      for (const c of existingMine?.commands ?? []) mergedMap.set(c.seq, c);
+      for (const c of incomingCmds) {
+        if (typeof c?.seq === "number" && c.ev) mergedMap.set(c.seq, c);
+      }
+      const mergedCommands = [...mergedMap.values()]
+        .sort((a, b) => a.seq - b.seq)
+        .slice(-16);
+
+      await kvSet<RelayPadMailbox>(
         `rp:${code}:${slot}`,
-        { slot, cid, seq, ts: now, events },
+        {
+          slot,
+          cid,
+          ts: now,
+          join: joinIn,
+          latestInput: inputIn,
+          commands: mergedCommands,
+        },
         20
       );
 
-      const fromHost = await kvGet<RelayHostPacket>(`rh:${code}:${cid}`);
+      const hostMailbox = await kvGet<RelayHostMailbox>(`rh:${code}:${cid}`);
       return Response.json(
-        { ok: true, slot, hostPacket: fromHost },
+        { ok: true, slot, hostMailbox },
         { headers: { "Cache-Control": "no-store" } }
       );
     }

@@ -5,7 +5,9 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import jsQR from "jsqr";
 import {
+  ArrowRight,
   Camera,
+  CheckCircle2,
   Gamepad2,
   Maximize2,
   MousePointer,
@@ -58,6 +60,12 @@ export function PadController() {
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
+    if (queryRoom.length === 6) {
+      setRoomInput(queryRoom);
+    }
+  }, [queryRoom]);
+
+  useEffect(() => {
     try {
       const savedName = localStorage.getItem("pp3d_name") || "";
       if (savedName) setNameInput(savedName);
@@ -88,66 +96,82 @@ export function PadController() {
     return () => clearInterval(timer);
   }, [joined, flushInput]);
 
-  const connectToRoom = useCallback((room: string, playerName: string) => {
+  const leaveRoomToJoinScreen = useCallback((errorMessage = "") => {
+    stopReconnectRef.current = true;
     if (linkRef.current) {
       linkRef.current.onClose = undefined;
-      linkRef.current.close();
+      linkRef.current.leaveAndClose();
+      linkRef.current = null;
     }
-    stopReconnectRef.current = false;
-    setHint("در حال اتصال به کنسول...");
-
-    const link = new PadLink(room);
-    linkRef.current = link;
-
-    link.onOpen = (tr) => {
-      setConnected(true);
-      setTransport(tr);
-      link.send({ t: "join", name: playerName });
-    };
-
-    link.onMessage = (m) => {
-      if (m.t === "welcome") {
-        const id = Number(m.id) || 0;
-        setPlayerColor(PLAYER_COLORS[id % PLAYER_COLORS.length]);
-        setHint("دسته متصل و آماده است!");
-      } else if (m.t === "role") {
-        const adm = Boolean(m.admin);
-        setIsAdmin(adm);
-        if (!adm) setMouseMode(false);
-      } else if (m.t === "mode") {
-        const lb = Boolean(m.lobby);
-        setInLobby(lb);
-        if (!lb) setMouseMode(false);
-        setLabelA(String(m.a || "A"));
-        setLabelB(String(m.b || "B"));
-        setHint(String(m.hint || ""));
-      } else if (m.t === "vib") {
-        try {
-          navigator.vibrate?.(Number(m.ms) || 45);
-        } catch {
-          // ignore
-        }
-      } else if (m.t === "noroom") {
-        stopReconnectRef.current = true;
-        setConnected(false);
-        setHint("اتاق پیدا نشد؛ کد ۶ رقمی یا QR را بررسی کن");
-      } else if (m.t === "full") {
-        stopReconnectRef.current = true;
-        setConnected(false);
-        setHint("ظرفیت اتاق تکمیل است (۱۰ نفر)");
-      }
-    };
-
-    link.onClose = () => {
-      setConnected(false);
-      if (!stopReconnectRef.current) {
-        setHint("ارتباط قطع شد؛ تلاش مجدد...");
-        setTimeout(() => {
-          if (!stopReconnectRef.current) connectToRoom(room, playerName);
-        }, 1300);
-      }
-    };
+    stateRef.current = { x: 0, y: 0, a: 0, b: 0, na: 0, nb: 0 };
+    setConnected(false);
+    setMouseMode(false);
+    setJoined(false);
+    if (errorMessage) setScanError(errorMessage);
   }, []);
+
+  const connectToRoom = useCallback(
+    (room: string, playerName: string) => {
+      if (linkRef.current) {
+        linkRef.current.onClose = undefined;
+        linkRef.current.close();
+      }
+      stopReconnectRef.current = false;
+      setHint("در حال اتصال به کنسول...");
+
+      const link = new PadLink(room);
+      linkRef.current = link;
+
+      link.onOpen = (tr) => {
+        setConnected(true);
+        setTransport(tr);
+        link.send({ t: "join", name: playerName });
+      };
+
+      link.onMessage = (m) => {
+        if (m.t === "welcome") {
+          const id = Number(m.id) || 0;
+          setPlayerColor(PLAYER_COLORS[id % PLAYER_COLORS.length]);
+          if (m.transport) setTransport(m.transport as TransportKind);
+          setHint("دسته متصل و آماده است!");
+        } else if (m.t === "role") {
+          const adm = Boolean(m.admin);
+          setIsAdmin(adm);
+          if (!adm) setMouseMode(false);
+        } else if (m.t === "mode") {
+          const lb = Boolean(m.lobby);
+          setInLobby(lb);
+          if (!lb) setMouseMode(false);
+          setLabelA(String(m.a || "A"));
+          setLabelB(String(m.b || "B"));
+          setHint(String(m.hint || ""));
+        } else if (m.t === "vib") {
+          try {
+            navigator.vibrate?.(Number(m.ms) || 45);
+          } catch {
+            // ignore
+          }
+        } else if (m.t === "noroom") {
+          leaveRoomToJoinScreen(
+            `اتاقی با کد ${room} پیدا نشد؛ کد ۶ رقمی صفحه بازی را بررسی کن.`
+          );
+        } else if (m.t === "full") {
+          leaveRoomToJoinScreen("ظرفیت این اتاق تکمیل است (حداکثر ۱۰ بازیکن).");
+        }
+      };
+
+      link.onClose = () => {
+        setConnected(false);
+        if (!stopReconnectRef.current) {
+          setHint("ارتباط قطع شد؛ اتصال مجدد...");
+          setTimeout(() => {
+            if (!stopReconnectRef.current) connectToRoom(room, playerName);
+          }, 1200);
+        }
+      };
+    },
+    [leaveRoomToJoinScreen]
+  );
 
   useEffect(() => {
     return () => {
@@ -168,12 +192,12 @@ export function PadController() {
     } catch {
       // ignore
     }
+    setScanError("");
     setNameInput(cleanName);
     setRoomInput(cleanRoom);
     setJoined(true);
     connectToRoom(cleanRoom, cleanName);
 
-    // Keep phone screen awake during gameplay
     try {
       navigator.wakeLock?.request("screen").catch(() => {});
     } catch {
@@ -216,6 +240,7 @@ export function PadController() {
               const match = qr.data.match(/[?&]room=(\d{6})/);
               if (match) {
                 setRoomInput(match[1]);
+                setScanError("");
                 setScannerOpen(false);
                 return;
               }
@@ -225,7 +250,7 @@ export function PadController() {
         };
         raf = requestAnimationFrame(scanTick);
       } catch {
-        setScanError("دسترسی دوربین داده نشد؛ کد ۶ رقمی را دستی وارد کن.");
+        setScanError("اجازه دوربین داده نشد؛ کد ۶ رقمی را دستی وارد کن.");
         setScannerOpen(false);
       }
     };
@@ -282,8 +307,13 @@ export function PadController() {
 
     const onDown = (e: PointerEvent) => {
       if (activePid !== null) return;
+      e.preventDefault();
       activePid = e.pointerId;
-      zone.setPointerCapture(e.pointerId);
+      try {
+        zone.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
       const rect = zone.getBoundingClientRect();
       ox = e.clientX;
       oy = e.clientY;
@@ -294,7 +324,10 @@ export function PadController() {
     };
 
     const onMove = (e: PointerEvent) => {
-      if (e.pointerId === activePid) updateStick(e);
+      if (e.pointerId === activePid) {
+        e.preventDefault();
+        updateStick(e);
+      }
     };
 
     const onUp = (e: PointerEvent) => {
@@ -361,9 +394,10 @@ export function PadController() {
 
   // ==================== JOIN VIEW ====================
   if (!joined) {
+    const qrDetected = queryRoom.length === 6 && roomInput === queryRoom;
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#080b12] px-5 text-center text-white">
-        <header className="fixed inset-x-0 top-0 flex h-14 items-center justify-between border-b border-[#1b2438] bg-[#080b12]/90 px-5 text-xs">
+      <div className="flex min-h-[100dvh] flex-col items-center justify-center bg-[#080b12] px-5 pt-14 text-center text-white">
+        <header className="fixed inset-x-0 top-0 z-20 flex h-14 items-center justify-between border-b border-[#1b2438] bg-[#080b12]/90 px-5 text-xs">
           <Link href="/" className="flex items-center gap-2 font-black text-white">
             <Gamepad2 className="h-5 w-5 text-[#22c55e]" />
             <span>3DGame</span>
@@ -382,38 +416,59 @@ export function PadController() {
           </div>
           <h1 className="text-2xl font-black">دسته بی‌سیم ۳بعدی</h1>
           <p className="mt-1 mb-5 text-xs text-[#9aa6c1]">
-            کد ۶ رقمی صفحه بازی را وارد کن یا QR را اسکن کن
+            {qrDetected
+              ? "کد اتاق از روی QR شناسایی شد؛ اسمت را بنویس و وارد شو"
+              : "کد ۶ رقمی صفحه بازی را وارد کن یا QR را اسکن کن"}
           </p>
 
           <div className="space-y-3">
-            <div className="flex gap-2">
-              <input
-                dir="ltr"
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                value={roomInput}
-                onChange={(e) => {
-                  setScanError("");
-                  setRoomInput(normalizeRoomDigits(e.target.value));
-                }}
-                placeholder="کد اتاق (مثلاً 482910)"
-                className="tabular-nums flex-1 rounded-2xl border-2 border-[#25324e] bg-[#090d16] px-4 py-3.5 text-center text-lg font-black tracking-widest text-white outline-none focus:border-[#22c55e]"
-              />
-              <button
-                type="button"
-                onClick={() => setScannerOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-2xl border border-[#22c55e]/50 bg-[#22c55e]/15 px-3.5 text-xs font-extrabold text-[#86efac]"
-              >
-                <Camera className="h-4 w-4" />
-                <span>اسکن</span>
-              </button>
-            </div>
+            {qrDetected && (
+              <div className="flex items-center justify-between rounded-2xl border border-[#22c55e]/40 bg-[#22c55e]/10 px-4 py-2.5 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-bold text-[#86efac]">
+                  <CheckCircle2 className="h-4 w-4" />
+                  اتاق {roomInput}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRoomInput("")}
+                  className="text-[11px] font-semibold text-[#9aa6c1] underline"
+                >
+                  تغییر کد
+                </button>
+              </div>
+            )}
+
+            {!qrDetected && (
+              <div className="flex gap-2">
+                <input
+                  dir="ltr"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={roomInput}
+                  onChange={(e) => {
+                    setScanError("");
+                    setRoomInput(normalizeRoomDigits(e.target.value));
+                  }}
+                  placeholder="کد اتاق (مثلاً 482910)"
+                  className="tabular-nums flex-1 rounded-2xl border-2 border-[#25324e] bg-[#090d16] px-4 py-3.5 text-center text-lg font-black tracking-widest text-white outline-none focus:border-[#22c55e]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setScannerOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-2xl border border-[#22c55e]/50 bg-[#22c55e]/15 px-3.5 text-xs font-extrabold text-[#86efac]"
+                >
+                  <Camera className="h-4 w-4" />
+                  <span>اسکن</span>
+                </button>
+              </div>
+            )}
 
             <input
               type="text"
               maxLength={12}
               value={nameInput}
+              autoFocus={qrDetected}
               onChange={(e) => setNameInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleJoin();
@@ -423,7 +478,9 @@ export function PadController() {
             />
 
             {scanError && (
-              <p className="text-xs font-bold text-red-400">{scanError}</p>
+              <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-bold text-red-300">
+                {scanError}
+              </p>
             )}
 
             <button
@@ -471,15 +528,31 @@ export function PadController() {
 
   return (
     <div
+      onContextMenu={(e) => e.preventDefault()}
       className="fixed inset-0 flex flex-col overflow-hidden bg-[#080b14] text-white select-none"
       style={{
         touchAction: "none",
+        WebkitUserSelect: "none",
+        WebkitTouchCallout: "none",
+        paddingTop: "env(safe-area-inset-top)",
+        paddingBottom: "env(safe-area-inset-bottom)",
+        paddingLeft: "env(safe-area-inset-left)",
+        paddingRight: "env(safe-area-inset-right)",
         background: `radial-gradient(100% 80% at 50% 115%, ${playerColor}3d, #080b14 68%)`,
       }}
     >
       {/* Top Gamepad Status Bar */}
-      <div className="mx-2.5 mt-2 flex items-center gap-2.5 rounded-full border border-white/12 bg-white/6 px-3 py-1.5">
-        <div className="flex max-w-[38%] items-center gap-2 rounded-full border border-white/15 bg-white/10 py-0.5 pr-1 pl-3">
+      <div className="mx-2.5 mt-2 flex items-center gap-2 rounded-full border border-white/12 bg-white/6 px-2.5 py-1.5">
+        <button
+          type="button"
+          onClick={() => leaveRoomToJoinScreen()}
+          title="خروج یا تغییر اتاق"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/8 text-[#cbd5e1]"
+        >
+          <ArrowRight className="h-4 w-4" />
+        </button>
+
+        <div className="flex max-w-[34%] items-center gap-2 rounded-full border border-white/15 bg-white/10 py-0.5 pr-1 pl-3">
           <span
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-black text-white shadow"
             style={{ backgroundColor: playerColor }}
@@ -556,15 +629,23 @@ export function PadController() {
 
       {/* Admin Touchpad Mode */}
       {mouseMode ? (
-        <AdminTouchpad send={(k, x, y) => linkRef.current?.send({ t: "m", k, x, y })} />
+        <AdminTouchpad
+          send={(k, x, y) => linkRef.current?.send({ t: "m", k, x, y })}
+        />
       ) : (
         /* Split Left Analog Joystick + Right Tactile 3D Arcade Buttons (LTR layout so Stick=Left, A/B=Right!) */
         <div
           dir="ltr"
           className="relative flex min-h-0 flex-1 flex-col landscape:flex-row"
+          style={{ touchAction: "none" }}
         >
           {/* Left Thumbstick Zone */}
-          <div ref={zoneRef} className="relative flex-[1.15]">
+          <div
+            ref={zoneRef}
+            data-testid="pad-joystick"
+            className="relative flex-[1.15]"
+            style={{ touchAction: "none", WebkitTouchCallout: "none" }}
+          >
             <div
               ref={ringRef}
               className="pointer-events-none absolute h-44 w-44 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white/20 bg-[#0d1326]/70"
@@ -597,12 +678,26 @@ export function PadController() {
           </div>
 
           {/* Right Arcade A / B Action Buttons */}
-          <div className="relative flex flex-1 items-center justify-center gap-6 px-6 pb-6">
+          <div
+            className="relative flex flex-1 items-center justify-center gap-6 px-6 pb-6"
+            style={{ touchAction: "none" }}
+          >
             {!hideB && (
               <button
                 type="button"
+                data-testid="pad-btn-b"
                 onPointerDown={(e) => {
-                  e.currentTarget.setPointerCapture(e.pointerId);
+                  e.preventDefault();
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                  try {
+                    navigator.vibrate?.(10);
+                  } catch {
+                    // ignore
+                  }
                   stateRef.current.b = 1;
                   stateRef.current.nb++;
                   setPressedB(true);
@@ -622,6 +717,8 @@ export function PadController() {
                   pressedB ? "translate-y-1.5 brightness-125" : ""
                 }`}
                 style={{
+                  touchAction: "none",
+                  WebkitTouchCallout: "none",
                   boxShadow: pressedB
                     ? "0 2px 0 #070a14, 0 0 28px #94a3b8"
                     : "0 8px 0 #070a14, 0 14px 24px rgba(0,0,0,0.65)",
@@ -633,8 +730,19 @@ export function PadController() {
 
             <button
               type="button"
+              data-testid="pad-btn-a"
               onPointerDown={(e) => {
-                e.currentTarget.setPointerCapture(e.pointerId);
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+                try {
+                  navigator.vibrate?.(12);
+                } catch {
+                  // ignore
+                }
                 stateRef.current.a = 1;
                 stateRef.current.na++;
                 setPressedA(true);
@@ -654,6 +762,8 @@ export function PadController() {
                 pressedA ? "translate-y-1.5 brightness-125" : ""
               }`}
               style={{
+                touchAction: "none",
+                WebkitTouchCallout: "none",
                 borderColor: playerColor,
                 background: `radial-gradient(circle at 40% 30%, ${playerColor}aa, #141a30 82%)`,
                 boxShadow: pressedA
@@ -688,8 +798,13 @@ function AdminTouchpad({
 
     const down = (e: PointerEvent) => {
       if (pid !== null) return;
+      e.preventDefault();
       pid = e.pointerId;
-      el.setPointerCapture(pid);
+      try {
+        el.setPointerCapture(pid);
+      } catch {
+        // ignore
+      }
       lx = e.clientX;
       ly = e.clientY;
       moved = 0;
@@ -728,6 +843,7 @@ function AdminTouchpad({
     <div className="flex min-h-0 flex-1 flex-col gap-3 p-3">
       <div
         ref={padRef}
+        style={{ touchAction: "none" }}
         className="flex flex-1 items-center justify-center rounded-2xl border border-white/20 bg-white/6 text-xs text-[#9aa6c1]"
       >
         انگشتت را برای حرکت نشانگر بکش • برای کلیک ضربه بزن

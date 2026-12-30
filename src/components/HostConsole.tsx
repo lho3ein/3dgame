@@ -75,6 +75,8 @@ export function HostConsole() {
   const [sfxOn, setSfxOn] = useState(true);
   const [soundBanner, setSoundBanner] = useState(true);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [joinToast, setJoinToast] = useState<string>("");
+  const activeRosterIdsRef = useRef<Set<number>>(new Set());
 
   // Virtual cursor controlled by Admin phone touchpad mode
   const [vCursor, setVCursor] = useState<{
@@ -171,13 +173,21 @@ export function HostConsole() {
         hint: "A = بازی دوباره • B = برگشت به لابی",
       });
     } else {
-      link.sendMode({
-        lobby: false,
-        gameName: game.name,
-        a: game.controls.aLabel,
-        b: game.controls.bLabel,
-        hint: game.name,
-      });
+      for (const p of humansRef.current) {
+        const inMatch = activeRosterIdsRef.current.has(p.id);
+        link.sendMode(
+          {
+            lobby: false,
+            gameName: game.name,
+            a: inMatch ? game.controls.aLabel : "—",
+            b: inMatch ? game.controls.bLabel : "—",
+            hint: inMatch
+              ? game.name
+              : "متصل شدی! از دست بعدی وارد زمین می‌شوی ⏳",
+          },
+          p.id
+        );
+      }
     }
   }, []);
 
@@ -264,6 +274,11 @@ export function HostConsole() {
         });
         botCursor++;
       }
+
+      activeRosterIdsRef.current = new Set(
+        roster.filter((r) => !r.isBot).map((r) => r.id)
+      );
+      syncPadsMode();
 
       // Mount Three.js WebGLRenderer & Scene
       const container = canvasWrapRef.current;
@@ -423,8 +438,12 @@ export function HostConsole() {
           // ignore
         }
       } else if (ev.t === "join") {
-        inputsRef.current.set(ev.id, blankInput());
+        if (!inputsRef.current.has(ev.id)) {
+          inputsRef.current.set(ev.id, blankInput());
+        }
         synthAudio.play("join");
+        setJoinToast(`📱 ${ev.name} متصل شد (${ev.transport.toUpperCase()})`);
+        setTimeout(() => setJoinToast(""), 3200);
         setHumanPlayers((prev) => {
           const filtered = prev.filter((p) => p.id !== ev.id);
           const next = [
@@ -1146,6 +1165,11 @@ export function HostConsole() {
       )}
 
       {/* Sound unlock toast */}
+      {joinToast && (
+        <div className="pointer-events-none fixed top-16 left-1/2 z-50 -translate-x-1/2 rounded-full border border-[#22c55e]/40 bg-[#0d1726]/95 px-4 py-1.5 text-xs font-extrabold text-[#86efac] shadow-xl">
+          {joinToast}
+        </div>
+      )}
       {soundBanner && (
         <div className="pointer-events-none fixed bottom-16 left-1/2 z-40 -translate-x-1/2 rounded-full bg-[#f59e0b] px-4 py-1.5 text-xs font-extrabold text-[#171103] shadow-lg">
           🔊 برای فعال‌شدن موسیقی و صدای بازی یک‌بار روی صفحه کلیک کن

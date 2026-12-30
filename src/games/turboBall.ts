@@ -219,7 +219,7 @@ export class TurboBallGame implements Game3DInstance {
     }
   }
 
-  public update(dt: number, _elapsed: number) {
+  public update(dt: number, elapsed: number) {
     if (this.finished) return;
 
     if (this.goalPause > 0) {
@@ -408,8 +408,8 @@ export class TurboBallGame implements Game3DInstance {
       });
     }
 
-    // Finish when timer ends (if tied, Golden Goal continues up to 25s extra!)
-    if (this.timeLeft <= 0 && this.blueScore !== this.orangeScore) {
+    // Finish when timer ends (if tied, Golden Goal overtime runs up to 25s extra)
+    if (this.timeLeft <= 0 && (this.blueScore !== this.orangeScore || elapsed > 125)) {
       this.finishMatch();
     }
   }

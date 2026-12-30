@@ -1,12 +1,12 @@
 import { getCache } from "@vercel/functions";
+import type { PadModePayload } from "@/lib/types";
 
 /**
- * Dual-tier ephemeral signaling & relay KV store:
- * - Tier 1: In-process memory inside warm Vercel Fluid Compute instances (<0.1ms)
- * - Tier 2: Vercel Regional Runtime Cache (`getCache`) shared across all instances in `fra1`
- *
- * Uses slot-sharded keys (0..11) for incoming phone offers and relay mailboxes so
- * concurrent QR scans never overwrite each other (zero read-modify-write races).
+ * Authoritative Regional KV Store for WebRTC Signaling & Lossless Cloud Relay:
+ * - In Vercel Production (`fra1`): uses `@vercel/functions` `getCache` as the single
+ *   regional source of truth across all Fluid Compute instances (never returning
+ *   stale local `memStore` entries after another instance calls `kvDel`).
+ * - In local `next dev` (where Runtime Cache is absent): seamlessly falls back to `memStore`.
  */
 
 interface MemEntry {
@@ -41,35 +41,39 @@ function runtimeCache() {
 
 export async function kvSet<T>(key: string, value: T, ttlSec = 90): Promise<void> {
   pruneMem();
-  memStore.set(key, {
-    value,
-    expiresAt: Date.now() + ttlSec * 1000,
-  });
   const cache = runtimeCache();
   if (cache) {
     try {
       await cache.set(key, value, { ttl: ttlSec, name: "pp3d-signal" });
+      memStore.set(key, { value, expiresAt: Date.now() + ttlSec * 1000 });
+      return;
     } catch {
-      // No-op in local dev where Vercel Runtime Cache is absent
+      // Fall through to local memory in dev environment
     }
   }
+  memStore.set(key, {
+    value,
+    expiresAt: Date.now() + ttlSec * 1000,
+  });
 }
 
 export async function kvGet<T>(key: string): Promise<T | null> {
   const now = Date.now();
-  const local = memStore.get(key);
   const cache = runtimeCache();
   if (cache) {
     try {
       const remote = (await cache.get(key)) as T | null;
       if (remote !== null && remote !== undefined) {
-        memStore.set(key, { value: remote, expiresAt: now + 60_000 });
         return remote;
       }
+      // Authoritative miss in regional Runtime Cache -> purge any stale local copy!
+      memStore.delete(key);
+      return null;
     } catch {
-      // Fallback to local memory
+      // Runtime Cache unavailable (local dev) -> fall back to memStore
     }
   }
+  const local = memStore.get(key);
   if (local && local.expiresAt > now) {
     return local.value as T;
   }
@@ -108,25 +112,32 @@ export interface AnswerRecord {
   ts: number;
 }
 
-export interface RelayJoinRecord {
+/**
+ * Lossless idempotent state mailbox for 4G/Symmetric-NAT Cloud Relay Pads.
+ * Preserves `join` identity, latest analog stick + monotonic press counters,
+ * and a rolling ring buffer of discrete admin commands so heartbeats never overwrite events.
+ */
+export interface RelayPadMailbox {
   slot: number;
   cid: string;
-  name: string;
   ts: number;
+  join: { name: string } | null;
+  latestInput: {
+    x: number;
+    y: number;
+    a: number;
+    b: number;
+    na: number;
+    nb: number;
+  } | null;
+  commands: Array<{ seq: number; ev: Record<string, unknown> }>;
 }
 
-export interface RelayPadPacket {
-  slot: number;
-  cid: string;
-  seq: number;
+export interface RelayHostMailbox {
   ts: number;
-  events: unknown[];
-}
-
-export interface RelayHostPacket {
-  seq: number;
-  ts: number;
-  events: unknown[];
+  welcome: { id: number; admin: boolean; rejected?: "full" } | null;
+  mode: PadModePayload | null;
+  vibs: Array<{ seq: number; ms: number }>;
 }
 
 export const OFFER_SLOTS = 12;

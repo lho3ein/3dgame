@@ -5,15 +5,18 @@ import type {
   PadModePayload,
   TransportKind,
 } from "@/lib/types";
+import type {
+  RelayHostMailbox,
+  RelayPadMailbox,
+} from "@/lib/server/signalStore";
 
 const MAX_PLAYERS = 10;
 
 const ICE_SERVERS: RTCIceServer[] = [
   {
     urls: [
-      "stun:stun.l.google.com:19302",
-      "stun:stun1.l.google.com:19302",
       "stun:stun.cloudflare.com:3478",
+      "stun:stun.l.google.com:19302",
     ],
   },
 ];
@@ -43,21 +46,43 @@ async function callSignal(body: Record<string, unknown>) {
   return (await res.json()) as Record<string, unknown>;
 }
 
-function waitIceGathered(pc: RTCPeerConnection, timeoutMs = 2200): Promise<void> {
+/**
+ * Fast ICE gathering: finishes immediately on 'complete', OR 280ms after the first
+ * STUN srflx candidate arrives (so a slow secondary STUN server never stalls joining!),
+ * with a hard 1500ms ceiling.
+ */
+function waitIceGathered(pc: RTCPeerConnection, maxMs = 1500): Promise<void> {
   return new Promise((done) => {
     if (pc.iceGatheringState === "complete") {
       done();
       return;
     }
-    const timer = setTimeout(done, timeoutMs);
-    const check = () => {
-      if (pc.iceGatheringState === "complete") {
-        clearTimeout(timer);
-        pc.removeEventListener("icegatheringstatechange", check);
-        done();
+    let finished = false;
+    let srflxTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(hardTimer);
+      if (srflxTimer) clearTimeout(srflxTimer);
+      pc.removeEventListener("icegatheringstatechange", onState);
+      pc.removeEventListener("icecandidate", onCand);
+      done();
+    };
+    const hardTimer = setTimeout(finish, maxMs);
+    const onState = () => {
+      if (pc.iceGatheringState === "complete") finish();
+    };
+    const onCand = (e: RTCPeerConnectionIceEvent) => {
+      if (!e.candidate) {
+        finish();
+        return;
+      }
+      if (e.candidate.candidate.includes("srflx") && !srflxTimer) {
+        srflxTimer = setTimeout(finish, 260);
       }
     };
-    pc.addEventListener("icegatheringstatechange", check);
+    pc.addEventListener("icegatheringstatechange", onState);
+    pc.addEventListener("icecandidate", onCand);
   });
 }
 
@@ -81,13 +106,16 @@ interface HostPeerSlot {
   id: number;
   cid: string;
   name: string;
+  isAdmin: boolean;
   transport: TransportKind;
   seen: number;
   pc?: RTCPeerConnection;
   ch?: RTCDataChannel;
-  lastRelaySeq?: number;
-  relayOutQueue: unknown[];
-  relayOutSeq: number;
+  lastCmdSeq: number;
+  lastInputKey: string;
+  currentMode: PadModePayload | null;
+  vibs: Array<{ seq: number; ms: number }>;
+  vibSeq: number;
 }
 
 export class HostLink {
@@ -96,10 +124,17 @@ export class HostLink {
   public onEvent?: (ev: HostEvent) => void;
 
   private slots: Array<HostPeerSlot | null> = new Array(MAX_PLAYERS).fill(null);
+  private rejectedRelayCids = new Map<string, number>();
   private pendingPeers = new Set<{ pc: RTCPeerConnection; seen: number }>();
   private bc: BroadcastChannel | null = null;
   private stopped = false;
   private hbTimer: ReturnType<typeof setInterval> | null = null;
+  private globalMode: PadModePayload = {
+    lobby: true,
+    a: "شروع ▶",
+    b: "—",
+    hint: "آماده!",
+  };
 
   constructor(initialCode = "", initialKey = "") {
     this.code = initialCode;
@@ -152,10 +187,10 @@ export class HostLink {
     for (let i = 0; i < MAX_PLAYERS; i++) {
       const slot = this.slots[i];
       if (!slot) continue;
-      const timeout = slot.transport === "relay" ? 12_000 : 8_500;
+      const timeout = slot.transport === "relay" ? 11_000 : 8_500;
       if (now - slot.seen > timeout) {
         this.dropSlot(i);
-      } else {
+      } else if (slot.transport !== "relay") {
         this.sendToPlayer(i, { t: "hb" });
       }
     }
@@ -169,25 +204,53 @@ export class HostLink {
         this.pendingPeers.delete(p);
       }
     }
+    for (const [cid, ts] of this.rejectedRelayCids) {
+      if (now - ts > 15_000) this.rejectedRelayCids.delete(cid);
+    }
+  }
+
+  private buildRelayOutPayload() {
+    const out: Array<{
+      cid: string;
+      mailbox: Omit<RelayHostMailbox, "ts">;
+    }> = [];
+
+    for (const slot of this.slots) {
+      if (!slot || slot.transport !== "relay") continue;
+      out.push({
+        cid: slot.cid,
+        mailbox: {
+          welcome: { id: slot.id, admin: slot.isAdmin },
+          mode: slot.currentMode ?? this.globalMode,
+          vibs: slot.vibs.slice(-6),
+        },
+      });
+    }
+
+    for (const [cid] of this.rejectedRelayCids) {
+      out.push({
+        cid,
+        mailbox: {
+          welcome: { id: -1, admin: false, rejected: "full" },
+          mode: null,
+          vibs: [],
+        },
+      });
+    }
+
+    return out;
   }
 
   private async pollLoop() {
     let first = true;
     while (!this.stopped) {
+      let hadNewRelayJoin = false;
       try {
-        const relayOut = this.slots
-          .filter((s): s is HostPeerSlot => !!s && s.transport === "relay")
-          .map((s) => ({
-            cid: s.cid,
-            seq: s.relayOutSeq,
-            events: s.relayOutQueue.slice(-16),
-          }));
-
         const res = await callSignal({
           a: "host",
           code: this.code,
           key: this.key,
-          relayOut,
+          relayOut: this.buildRelayOutPayload(),
         });
 
         const nextCode = String(res.code || "");
@@ -210,21 +273,25 @@ export class HostLink {
           }
 
           const relayIn = Array.isArray(res.relayIn)
-            ? (res.relayIn as Array<{
-                cid: string;
-                seq: number;
-                events: Array<Record<string, unknown>>;
-              }>)
+            ? (res.relayIn as RelayPadMailbox[])
             : [];
-          for (const pkt of relayIn) {
-            this.processRelayPacket(pkt);
+          for (const mb of relayIn) {
+            if (this.processRelayMailbox(mb)) {
+              hadNewRelayJoin = true;
+            }
           }
         }
       } catch {
         // Transient network hiccup; retry smoothly
       }
+
+      // If a brand-new relay player just joined, push welcome back immediately (20ms)!
+      if (hadNewRelayJoin) {
+        await sleep(20);
+        continue;
+      }
       const hasRelayPlayers = this.slots.some((s) => s?.transport === "relay");
-      await sleep(hasRelayPlayers ? 220 : 1200);
+      await sleep(hasRelayPlayers ? 95 : 1000);
     }
   }
 
@@ -241,11 +308,8 @@ export class HostLink {
     let boundSlotId = -1;
 
     pc.onconnectionstatechange = () => {
-      if (
-        pc.connectionState === "failed" ||
-        pc.connectionState === "closed" ||
-        pc.connectionState === "disconnected"
-      ) {
+      // Only drop on terminal 'failed' or 'closed' — transient 'disconnected' self-heals!
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
         this.pendingPeers.delete(pending);
         if (boundSlotId >= 0 && this.slots[boundSlotId]?.pc === pc) {
           this.dropSlot(boundSlotId);
@@ -308,37 +372,72 @@ export class HostLink {
     }
   }
 
-  private processRelayPacket(pkt: {
-    cid: string;
-    seq: number;
-    events: Array<Record<string, unknown>>;
-  }) {
-    if (!pkt.cid || !Array.isArray(pkt.events)) return;
-    const existing = this.slots.find((s) => s?.cid === pkt.cid);
-    if (existing && existing.transport !== "relay") {
-      // Already upgraded to direct WebRTC or local BroadcastChannel
-      return;
+  private processRelayMailbox(mb: RelayPadMailbox): boolean {
+    if (!mb?.cid) return false;
+    let slot = this.slots.find((s) => s?.cid === mb.cid) ?? null;
+
+    // Ignore relay packets if this phone already upgraded to direct WebRTC or Local
+    if (slot && slot.transport !== "relay") {
+      return false;
     }
-    if (existing && typeof existing.lastRelaySeq === "number" && pkt.seq <= existing.lastRelaySeq) {
-      existing.seen = Date.now();
-      return;
+
+    let newlyJoined = false;
+    if (!slot && mb.join) {
+      const assignedId = this.handleIncomingFromCid(
+        mb.cid,
+        "relay",
+        { t: "join", name: mb.join.name },
+        () => {}
+      );
+      if (assignedId < 0) {
+        this.rejectedRelayCids.set(mb.cid, Date.now());
+        return true;
+      }
+      slot = this.slots[assignedId];
+      newlyJoined = true;
     }
-    for (const ev of pkt.events) {
-      this.handleIncomingFromCid(pkt.cid, "relay", ev, (reply) => {
-        const slot = this.slots.find((s) => s?.cid === pkt.cid);
-        if (slot) {
-          slot.relayOutSeq++;
-          slot.relayOutQueue.push({ seq: slot.relayOutSeq, payload: reply });
-          if (slot.relayOutQueue.length > 20) {
-            slot.relayOutQueue.splice(0, slot.relayOutQueue.length - 20);
-          }
+
+    if (!slot) return false;
+    slot.seen = Date.now();
+
+    if (mb.latestInput) {
+      const inp = mb.latestInput;
+      const key = `${inp.x},${inp.y},${inp.a},${inp.b},${inp.na},${inp.nb}`;
+      if (key !== slot.lastInputKey) {
+        slot.lastInputKey = key;
+        this.handleIncomingFromCid(
+          mb.cid,
+          "relay",
+          { t: "in", ...inp },
+          () => {}
+        );
+      }
+    }
+
+    if (Array.isArray(mb.commands)) {
+      for (const cmd of mb.commands) {
+        if (cmd.seq > slot.lastCmdSeq) {
+          slot.lastCmdSeq = cmd.seq;
+          this.handleIncomingFromCid(mb.cid, "relay", cmd.ev, () => {});
         }
-      });
+      }
     }
-    const updated = this.slots.find((s) => s?.cid === pkt.cid);
-    if (updated) {
-      updated.lastRelaySeq = pkt.seq;
-      updated.seen = Date.now();
+
+    return newlyJoined;
+  }
+
+  private recomputeAdminRoles() {
+    let minId = -1;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (this.slots[i]) {
+        minId = i;
+        break;
+      }
+    }
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      const s = this.slots[i];
+      if (!s) continue;
+      s.isAdmin = i === minId;
     }
   }
 
@@ -353,7 +452,8 @@ export class HostLink {
     let idx = this.slots.findIndex((s) => s?.cid === cid);
 
     if (m.t === "join") {
-      const cleanName = String(m.name || "بازیکن").trim().slice(0, 14) || "بازیکن";
+      const cleanName =
+        String(m.name || "بازیکن").trim().slice(0, 14) || "بازیکن";
       if (idx < 0) {
         idx = this.slots.findIndex((s) => s === null);
       }
@@ -375,14 +475,19 @@ export class HostLink {
         id: idx,
         cid,
         name: cleanName,
+        isAdmin: false,
         transport,
         seen: Date.now(),
         pc,
         ch,
-        relayOutQueue: prev?.relayOutQueue ?? [],
-        relayOutSeq: prev?.relayOutSeq ?? 0,
+        lastCmdSeq: prev?.lastCmdSeq ?? 0,
+        lastInputKey: "",
+        currentMode: this.globalMode,
+        vibs: prev?.vibs ?? [],
+        vibSeq: prev?.vibSeq ?? 0,
       };
       this.slots[idx] = slot;
+      this.recomputeAdminRoles();
       directReply({ t: "welcome", id: idx, transport });
       this.emit({ t: "join", id: idx, name: cleanName, cid, transport });
       return idx;
@@ -392,11 +497,22 @@ export class HostLink {
     const slot = this.slots[idx]!;
     slot.seen = Date.now();
 
-    // Upgrade transport if WebRTC opens after relay
     if (transport === "webrtc" && slot.transport === "relay") {
       slot.transport = "webrtc";
       slot.pc = pc;
       slot.ch = ch;
+      this.emit({
+        t: "join",
+        id: idx,
+        name: slot.name,
+        cid: slot.cid,
+        transport: "webrtc",
+      });
+    }
+
+    if (m.t === "leave_room") {
+      this.dropSlot(idx);
+      return -1;
     }
 
     if (m.t === "hb") {
@@ -432,6 +548,7 @@ export class HostLink {
     const slot = this.slots[id];
     if (!slot) return;
     this.slots[id] = null;
+    this.recomputeAdminRoles();
     if (slot.pc) {
       try {
         slot.pc.close();
@@ -446,6 +563,22 @@ export class HostLink {
     const slot = this.slots[id];
     if (!slot) return;
 
+    if (payload.t === "role") {
+      slot.isAdmin = Boolean(payload.admin);
+    } else if (payload.t === "mode") {
+      slot.currentMode = {
+        lobby: Boolean(payload.lobby),
+        gameName: payload.gameName ? String(payload.gameName) : undefined,
+        a: payload.a ? String(payload.a) : "A",
+        b: payload.b ? String(payload.b) : "B",
+        hint: payload.hint ? String(payload.hint) : "",
+      };
+    } else if (payload.t === "vib") {
+      slot.vibSeq++;
+      slot.vibs.push({ seq: slot.vibSeq, ms: Number(payload.ms) || 45 });
+      if (slot.vibs.length > 6) slot.vibs.shift();
+    }
+
     if (slot.transport === "local" && this.bc) {
       this.bc.postMessage({ ...payload, targetCid: slot.cid });
       return;
@@ -453,17 +586,8 @@ export class HostLink {
     if (slot.transport === "webrtc" && slot.ch?.readyState === "open") {
       try {
         slot.ch.send(JSON.stringify(payload));
-        return;
       } catch {
         // ignore
-      }
-    }
-    if (slot.transport === "relay") {
-      if (payload.t === "hb") return;
-      slot.relayOutSeq++;
-      slot.relayOutQueue.push({ seq: slot.relayOutSeq, payload });
-      if (slot.relayOutQueue.length > 20) {
-        slot.relayOutQueue.splice(0, slot.relayOutQueue.length - 20);
       }
     }
   }
@@ -475,6 +599,7 @@ export class HostLink {
   }
 
   public sendMode(mode: PadModePayload, targetId?: number) {
+    this.globalMode = mode;
     const msg = { t: "mode", ...mode };
     if (typeof targetId === "number") this.sendToPlayer(targetId, msg);
     else this.broadcast(msg);
@@ -534,10 +659,25 @@ export class PadLink {
   private closed = false;
   private seen = Date.now();
   private watchTimer: ReturnType<typeof setInterval> | null = null;
+
+  // Relay lossless mailbox client state
   private relayActive = false;
-  private relayQueue: Record<string, unknown>[] = [];
-  private relaySeq = 0;
-  private lastHostRelaySeq = 0;
+  private relayJoin: { name: string } | null = null;
+  private relayLatestInput: {
+    x: number;
+    y: number;
+    a: number;
+    b: number;
+    na: number;
+    nb: number;
+  } | null = null;
+  private relayCommands: Array<{ seq: number; ev: Record<string, unknown> }> =
+    [];
+  private relayCmdSeq = 0;
+  private relayWelcomedId: number | null = null;
+  private relayLastAdmin: boolean | null = null;
+  private relayLastModeJson = "";
+  private relayLastVibSeq = 0;
 
   constructor(code: string) {
     this.code = code.replace(/\D/g, "");
@@ -560,7 +700,7 @@ export class PadLink {
   }
 
   private async connect() {
-    // 1. Try instant local BroadcastChannel first (same-browser multi-tab test!)
+    // 1. Instant local BroadcastChannel check (same-browser multi-tab testing)
     if (typeof BroadcastChannel !== "undefined") {
       const bc = new BroadcastChannel(`pp3d-room-${this.code}`);
       let localFound = false;
@@ -582,7 +722,7 @@ export class PadLink {
       };
       this.bc = bc;
       bc.postMessage({ t: "bc_ping", cid: this.cid });
-      await sleep(110);
+      await sleep(90);
       if (localFound) {
         this.startWatchdog();
         return;
@@ -595,8 +735,19 @@ export class PadLink {
       this.bc = null;
     }
 
-    // 2. Primary P2P WebRTC DataChannel negotiation
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    // 2. Primary P2P WebRTC DataChannel (if WebRTC is supported in this browser)
+    if (typeof RTCPeerConnection === "undefined") {
+      this.startRelayFallback();
+      return;
+    }
+
+    let pc: RTCPeerConnection;
+    try {
+      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    } catch {
+      this.startRelayFallback();
+      return;
+    }
     this.pc = pc;
     const ch = pc.createDataChannel("pad", { ordered: true });
     this.ch = ch;
@@ -641,10 +792,9 @@ export class PadLink {
       }
 
       const pid = String(res.pid || "");
-      // Wait up to 4.5s for answer + P2P ICE open; if strict NAT blocks P2P, seamlessly start Cloud Relay!
       let answered = false;
       for (let i = 0; i < 6 && !this.closed && this.readyState !== 1; i++) {
-        await sleep(750);
+        await sleep(600);
         if (!answered) {
           const ans = await callSignal({ a: "wait", code: this.code, pid });
           if (typeof ans.sdp === "string" && ans.sdp) {
@@ -654,13 +804,11 @@ export class PadLink {
         }
       }
 
-      if (!this.closed && this.readyState !== 1) {
-        // Wait an extra 1.5s if answer arrived right at the end
-        if (answered) await sleep(1500);
+      if (!this.closed && this.readyState !== 1 && answered) {
+        await sleep(1100);
       }
 
       if (!this.closed && this.readyState !== 1) {
-        // Seamless Symmetric-NAT Fallback (4G/5G <-> Home Wi-Fi)
         this.startRelayFallback();
       }
     } catch {
@@ -676,7 +824,7 @@ export class PadLink {
       if (this.transport === "local" && this.bc) {
         this.bc.postMessage({ t: "hb", cid: this.cid });
       }
-      if (Date.now() - this.seen > 11_000) {
+      if (!this.relayActive && Date.now() - this.seen > 11_500) {
         this.close();
       }
     }, 2500);
@@ -695,17 +843,14 @@ export class PadLink {
   private async relayLoop() {
     while (!this.closed && this.relayActive) {
       try {
-        const batch = this.relayQueue.splice(0, 16);
-        if (batch.length === 0) {
-          batch.push({ t: "hb", cid: this.cid });
-        }
-        this.relaySeq++;
+        const cmdsToSend = this.relayCommands.slice(-12);
         const res = await callSignal({
           a: "relay",
           code: this.code,
           cid: this.cid,
-          seq: this.relaySeq,
-          events: batch,
+          join: this.relayJoin,
+          latestInput: this.relayLatestInput,
+          commands: cmdsToSend,
         });
 
         if (res.noroom) {
@@ -716,32 +861,77 @@ export class PadLink {
 
         if (res.ok) {
           this.seen = Date.now();
-          const hp = res.hostPacket as
-            | {
-                seq: number;
-                events: Array<{ seq: number; payload: Record<string, unknown> }>;
+          const hm = res.hostMailbox as RelayHostMailbox | null | undefined;
+          if (hm) {
+            if (hm.welcome?.rejected === "full") {
+              this.onMessage?.({ t: "full" });
+              this.close();
+              return;
+            }
+            if (
+              hm.welcome &&
+              hm.welcome.id >= 0 &&
+              this.relayWelcomedId !== hm.welcome.id
+            ) {
+              this.relayWelcomedId = hm.welcome.id;
+              this.onMessage?.({
+                t: "welcome",
+                id: hm.welcome.id,
+                transport: "relay",
+              });
+            }
+            if (
+              hm.welcome &&
+              this.relayLastAdmin !== hm.welcome.admin
+            ) {
+              this.relayLastAdmin = hm.welcome.admin;
+              this.onMessage?.({ t: "role", admin: hm.welcome.admin });
+            }
+            if (hm.mode) {
+              const mj = JSON.stringify(hm.mode);
+              if (mj !== this.relayLastModeJson) {
+                this.relayLastModeJson = mj;
+                this.onMessage?.({ t: "mode", ...hm.mode });
               }
-            | null
-            | undefined;
-          if (hp && Array.isArray(hp.events)) {
-            for (const item of hp.events) {
-              if (item.seq > this.lastHostRelaySeq) {
-                this.lastHostRelaySeq = item.seq;
-                this.onMessage?.(item.payload);
+            }
+            if (Array.isArray(hm.vibs)) {
+              for (const v of hm.vibs) {
+                if (v.seq > this.relayLastVibSeq) {
+                  this.relayLastVibSeq = v.seq;
+                  this.onMessage?.({ t: "vib", ms: v.ms });
+                }
               }
             }
           }
         }
       } catch {
-        // retry next tick
+        // Retry next tick
       }
-      await sleep(110);
+      await sleep(95);
     }
   }
 
   public send(payload: Record<string, unknown>) {
     if (this.closed || this.readyState !== 1) return;
     const enriched: Record<string, unknown> = { ...payload, cid: this.cid };
+
+    // Always mirror into relay state so even if P2P falls over, identity/input is ready
+    if (enriched.t === "join") {
+      this.relayJoin = { name: String(enriched.name || "بازیکن") };
+    } else if (enriched.t === "in") {
+      this.relayLatestInput = {
+        x: Number(enriched.x) || 0,
+        y: Number(enriched.y) || 0,
+        a: enriched.a ? 1 : 0,
+        b: enriched.b ? 1 : 0,
+        na: Number(enriched.na) || 0,
+        nb: Number(enriched.nb) || 0,
+      };
+    } else if (enriched.t === "m" || enriched.t === "leave_room") {
+      this.relayCmdSeq++;
+      this.relayCommands.push({ seq: this.relayCmdSeq, ev: enriched });
+      if (this.relayCommands.length > 16) this.relayCommands.shift();
+    }
 
     if (this.transport === "local" && this.bc) {
       this.bc.postMessage(enriched);
@@ -754,23 +944,12 @@ export class PadLink {
       } catch {
         // ignore
       }
-      return;
     }
+  }
 
-    if (this.transport === "relay") {
-      // Coalesce continuous stick input frames so relay queue stays tiny and crisp
-      if (
-        enriched.t === "in" &&
-        this.relayQueue.length > 0 &&
-        this.relayQueue[this.relayQueue.length - 1].t === "in" &&
-        this.relayQueue[this.relayQueue.length - 1].na === enriched.na &&
-        this.relayQueue[this.relayQueue.length - 1].nb === enriched.nb
-      ) {
-        this.relayQueue[this.relayQueue.length - 1] = enriched;
-      } else {
-        this.relayQueue.push(enriched);
-      }
-    }
+  public leaveAndClose() {
+    this.send({ t: "leave_room" });
+    this.close();
   }
 
   public close() {
