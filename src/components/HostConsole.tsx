@@ -438,12 +438,15 @@ export function HostConsole() {
           // ignore
         }
       } else if (ev.t === "join") {
+        const alreadyPresent = humansRef.current.some((p) => p.id === ev.id && p.cid === ev.cid);
         if (!inputsRef.current.has(ev.id)) {
           inputsRef.current.set(ev.id, blankInput());
         }
-        synthAudio.play("join");
-        setJoinToast(`📱 ${ev.name} متصل شد (${ev.transport.toUpperCase()})`);
-        setTimeout(() => setJoinToast(""), 3200);
+        if (!alreadyPresent) {
+          synthAudio.play("join");
+          setJoinToast(`📱 ${ev.name} متصل شد (${ev.transport.toUpperCase()})`);
+          setTimeout(() => setJoinToast(""), 3200);
+        }
         setHumanPlayers((prev) => {
           const filtered = prev.filter((p) => p.id !== ev.id);
           const next = [

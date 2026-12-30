@@ -140,8 +140,8 @@ export interface RelayHostMailbox {
   vibs: Array<{ seq: number; ms: number }>;
 }
 
-export const OFFER_SLOTS = 12;
-export const RELAY_SLOTS = 10;
+export const OFFER_SLOTS = 24;
+export const RELAY_SLOTS = 20;
 
 export function hashSlot(seed: string, mod: number): number {
   let h = 2166136261;
