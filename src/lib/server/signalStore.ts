@@ -117,19 +117,22 @@ export interface AnswerRecord {
  * Preserves `join` identity, latest analog stick + monotonic press counters,
  * and a rolling ring buffer of discrete admin commands so heartbeats never overwrite events.
  */
+export interface RelayInputFrame {
+  seq: number;
+  x: number;
+  y: number;
+  a: number;
+  b: number;
+  na: number;
+  nb: number;
+}
+
 export interface RelayPadMailbox {
   slot: number;
   cid: string;
   ts: number;
   join: { name: string } | null;
-  latestInput: {
-    x: number;
-    y: number;
-    a: number;
-    b: number;
-    na: number;
-    nb: number;
-  } | null;
+  inputs: RelayInputFrame[];
   commands: Array<{ seq: number; ev: Record<string, unknown> }>;
 }
 

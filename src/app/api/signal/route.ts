@@ -9,6 +9,7 @@ import {
   type OfferRecord,
   RELAY_SLOTS,
   type RelayHostMailbox,
+  type RelayInputFrame,
   type RelayPadMailbox,
   type RoomRecord,
 } from "@/lib/server/signalStore";
@@ -255,17 +256,27 @@ export async function POST(request: Request) {
             }
           : existingMine?.join ?? null;
 
-      const inputIn =
-        body.latestInput && typeof body.latestInput === "object"
-          ? {
-              x: Number((body.latestInput as Record<string, unknown>).x) || 0,
-              y: Number((body.latestInput as Record<string, unknown>).y) || 0,
-              a: (body.latestInput as Record<string, unknown>).a ? 1 : 0,
-              b: (body.latestInput as Record<string, unknown>).b ? 1 : 0,
-              na: Number((body.latestInput as Record<string, unknown>).na) || 0,
-              nb: Number((body.latestInput as Record<string, unknown>).nb) || 0,
-            }
-          : existingMine?.latestInput ?? null;
+      const incomingInputs = Array.isArray(body.inputs)
+        ? (body.inputs as RelayInputFrame[])
+        : [];
+      const inMap = new Map<number, RelayInputFrame>();
+      for (const f of existingMine?.inputs ?? []) inMap.set(f.seq, f);
+      for (const f of incomingInputs) {
+        if (typeof f?.seq === "number") {
+          inMap.set(f.seq, {
+            seq: f.seq,
+            x: Number(f.x) || 0,
+            y: Number(f.y) || 0,
+            a: f.a ? 1 : 0,
+            b: f.b ? 1 : 0,
+            na: Number(f.na) || 0,
+            nb: Number(f.nb) || 0,
+          });
+        }
+      }
+      const mergedInputs = [...inMap.values()]
+        .sort((a, b) => a.seq - b.seq)
+        .slice(-12);
 
       const incomingCmds = Array.isArray(body.commands)
         ? (body.commands as Array<{ seq: number; ev: Record<string, unknown> }>)
@@ -289,7 +300,7 @@ export async function POST(request: Request) {
           cid,
           ts: now,
           join: joinIn,
-          latestInput: inputIn,
+          inputs: mergedInputs,
           commands: mergedCommands,
         },
         20

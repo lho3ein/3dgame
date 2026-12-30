@@ -7,6 +7,7 @@ import type {
 } from "@/lib/types";
 import type {
   RelayHostMailbox,
+  RelayInputFrame,
   RelayPadMailbox,
 } from "@/lib/server/signalStore";
 
@@ -112,7 +113,7 @@ interface HostPeerSlot {
   pc?: RTCPeerConnection;
   ch?: RTCDataChannel;
   lastCmdSeq: number;
-  lastInputKey: string;
+  lastInputSeq: number;
   currentMode: PadModePayload | null;
   vibs: Array<{ seq: number; ms: number }>;
   vibSeq: number;
@@ -400,17 +401,17 @@ export class HostLink {
     if (!slot) return false;
     slot.seen = Date.now();
 
-    if (mb.latestInput) {
-      const inp = mb.latestInput;
-      const key = `${inp.x},${inp.y},${inp.a},${inp.b},${inp.na},${inp.nb}`;
-      if (key !== slot.lastInputKey) {
-        slot.lastInputKey = key;
-        this.handleIncomingFromCid(
-          mb.cid,
-          "relay",
-          { t: "in", ...inp },
-          () => {}
-        );
+    if (Array.isArray(mb.inputs)) {
+      for (const inp of mb.inputs) {
+        if (inp.seq > slot.lastInputSeq) {
+          slot.lastInputSeq = inp.seq;
+          this.handleIncomingFromCid(
+            mb.cid,
+            "relay",
+            { t: "in", ...inp },
+            () => {}
+          );
+        }
       }
     }
 
@@ -481,7 +482,7 @@ export class HostLink {
         pc,
         ch,
         lastCmdSeq: prev?.lastCmdSeq ?? 0,
-        lastInputKey: "",
+        lastInputSeq: prev?.lastInputSeq ?? 0,
         currentMode: this.globalMode,
         vibs: prev?.vibs ?? [],
         vibSeq: prev?.vibSeq ?? 0,
@@ -663,17 +664,13 @@ export class PadLink {
   // Relay lossless mailbox client state
   private relayActive = false;
   private relayJoin: { name: string } | null = null;
-  private relayLatestInput: {
-    x: number;
-    y: number;
-    a: number;
-    b: number;
-    na: number;
-    nb: number;
-  } | null = null;
+  private relayInputs: RelayInputFrame[] = [];
+  private relayInputSeq = 0;
   private relayCommands: Array<{ seq: number; ev: Record<string, unknown> }> =
     [];
   private relayCmdSeq = 0;
+  private relayInFlight = 0;
+  private relayLastImmediateTs = 0;
   private relayWelcomedId: number | null = null;
   private relayLastAdmin: boolean | null = null;
   private relayLastModeJson = "";
@@ -847,74 +844,78 @@ export class PadLink {
     void this.relayLoop();
   }
 
-  private async relayLoop() {
-    while (!this.closed && this.relayActive) {
-      try {
-        const cmdsToSend = this.relayCommands.slice(-12);
-        const res = await callSignal({
-          a: "relay",
-          code: this.code,
-          cid: this.cid,
-          join: this.relayJoin,
-          latestInput: this.relayLatestInput,
-          commands: cmdsToSend,
-        });
+  private async syncRelayOnce() {
+    if (this.closed || !this.relayActive || this.relayInFlight >= 2) return;
+    this.relayInFlight++;
+    try {
+      const res = await callSignal({
+        a: "relay",
+        code: this.code,
+        cid: this.cid,
+        join: this.relayJoin,
+        inputs: this.relayInputs.slice(-10),
+        commands: this.relayCommands.slice(-12),
+      });
 
-        if (res.noroom) {
-          this.onMessage?.({ t: "noroom" });
-          this.close();
-          return;
-        }
+      if (res.noroom) {
+        this.onMessage?.({ t: "noroom" });
+        this.close();
+        return;
+      }
 
-        if (res.ok) {
-          this.seen = Date.now();
-          const hm = res.hostMailbox as RelayHostMailbox | null | undefined;
-          if (hm) {
-            if (hm.welcome?.rejected === "full") {
-              this.onMessage?.({ t: "full" });
-              this.close();
-              return;
+      if (res.ok) {
+        this.seen = Date.now();
+        const hm = res.hostMailbox as RelayHostMailbox | null | undefined;
+        if (hm) {
+          if (hm.welcome?.rejected === "full") {
+            this.onMessage?.({ t: "full" });
+            this.close();
+            return;
+          }
+          if (
+            hm.welcome &&
+            hm.welcome.id >= 0 &&
+            this.relayWelcomedId !== hm.welcome.id
+          ) {
+            this.relayWelcomedId = hm.welcome.id;
+            this.onMessage?.({
+              t: "welcome",
+              id: hm.welcome.id,
+              transport: "relay",
+            });
+          }
+          if (hm.welcome && this.relayLastAdmin !== hm.welcome.admin) {
+            this.relayLastAdmin = hm.welcome.admin;
+            this.onMessage?.({ t: "role", admin: hm.welcome.admin });
+          }
+          if (hm.mode) {
+            const mj = JSON.stringify(hm.mode);
+            if (mj !== this.relayLastModeJson) {
+              this.relayLastModeJson = mj;
+              this.onMessage?.({ t: "mode", ...hm.mode });
             }
-            if (
-              hm.welcome &&
-              hm.welcome.id >= 0 &&
-              this.relayWelcomedId !== hm.welcome.id
-            ) {
-              this.relayWelcomedId = hm.welcome.id;
-              this.onMessage?.({
-                t: "welcome",
-                id: hm.welcome.id,
-                transport: "relay",
-              });
-            }
-            if (
-              hm.welcome &&
-              this.relayLastAdmin !== hm.welcome.admin
-            ) {
-              this.relayLastAdmin = hm.welcome.admin;
-              this.onMessage?.({ t: "role", admin: hm.welcome.admin });
-            }
-            if (hm.mode) {
-              const mj = JSON.stringify(hm.mode);
-              if (mj !== this.relayLastModeJson) {
-                this.relayLastModeJson = mj;
-                this.onMessage?.({ t: "mode", ...hm.mode });
-              }
-            }
-            if (Array.isArray(hm.vibs)) {
-              for (const v of hm.vibs) {
-                if (v.seq > this.relayLastVibSeq) {
-                  this.relayLastVibSeq = v.seq;
-                  this.onMessage?.({ t: "vib", ms: v.ms });
-                }
+          }
+          if (Array.isArray(hm.vibs)) {
+            for (const v of hm.vibs) {
+              if (v.seq > this.relayLastVibSeq) {
+                this.relayLastVibSeq = v.seq;
+                this.onMessage?.({ t: "vib", ms: v.ms });
               }
             }
           }
         }
-      } catch {
-        // Retry next tick
       }
-      await sleep(95);
+    } catch {
+      // Retry next tick
+    } finally {
+      this.relayInFlight--;
+    }
+  }
+
+  private async relayLoop() {
+    while (!this.closed && this.relayActive) {
+      await this.syncRelayOnce();
+      await sleep(85);
     }
   }
 
@@ -922,11 +923,12 @@ export class PadLink {
     if (this.closed || this.readyState !== 1) return;
     const enriched: Record<string, unknown> = { ...payload, cid: this.cid };
 
-    // Always mirror into relay state so even if P2P falls over, identity/input is ready
+    let urgentRelayFlush = false;
     if (enriched.t === "join") {
       this.relayJoin = { name: String(enriched.name || "بازیکن") };
+      urgentRelayFlush = true;
     } else if (enriched.t === "in") {
-      this.relayLatestInput = {
+      const frame: Omit<RelayInputFrame, "seq"> = {
         x: Number(enriched.x) || 0,
         y: Number(enriched.y) || 0,
         a: enriched.a ? 1 : 0,
@@ -934,10 +936,31 @@ export class PadLink {
         na: Number(enriched.na) || 0,
         nb: Number(enriched.nb) || 0,
       };
+      const prev = this.relayInputs[this.relayInputs.length - 1];
+      const buttonOrZeroTransition =
+        !prev ||
+        prev.na !== frame.na ||
+        prev.nb !== frame.nb ||
+        prev.a !== frame.a ||
+        prev.b !== frame.b ||
+        ((frame.x === 0 && frame.y === 0) !== (prev.x === 0 && prev.y === 0)) ||
+        Math.hypot(frame.x - prev.x, frame.y - prev.y) >= 0.22;
+
+      if (buttonOrZeroTransition) {
+        this.relayInputSeq++;
+        this.relayInputs.push({ seq: this.relayInputSeq, ...frame });
+        if (this.relayInputs.length > 10) this.relayInputs.shift();
+        urgentRelayFlush = true;
+      } else if (prev) {
+        // Fine stick micro-adjustment: update tail frame in-place without dropping transitions
+        prev.x = frame.x;
+        prev.y = frame.y;
+      }
     } else if (enriched.t === "m" || enriched.t === "leave_room") {
       this.relayCmdSeq++;
       this.relayCommands.push({ seq: this.relayCmdSeq, ev: enriched });
       if (this.relayCommands.length > 16) this.relayCommands.shift();
+      urgentRelayFlush = true;
     }
 
     if (this.transport === "local" && this.bc) {
@@ -951,6 +974,16 @@ export class PadLink {
       } catch {
         // ignore
       }
+      return;
+    }
+
+    if (
+      this.relayActive &&
+      urgentRelayFlush &&
+      Date.now() - this.relayLastImmediateTs >= 70
+    ) {
+      this.relayLastImmediateTs = Date.now();
+      void this.syncRelayOnce();
     }
   }
 
